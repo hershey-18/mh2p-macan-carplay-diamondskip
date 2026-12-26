@@ -9,6 +9,8 @@ import de.audi.atip.interapp.combi.bap.audio.CombiBAPServiceToneListener;
 import de.audi.atip.interapp.combi.bap.audio.CombiBAPSourceChangeService;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Timer;
+import java.util.TimerTask;
 import org.osgi.framework.ServiceReference;
 
 public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, CombiBAPServiceToneListener {
@@ -17,12 +19,21 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     private static final String TM_SERVICE = "de.audi.atip.interapp.combi.bap.audio.CombiBAPServiceTerminalMode";
     private static final int LOG_INFO = 1000000;
     private static final int MAX_STEPS = 5;
+    private static final long DOUBLE_PRESS_WINDOW_MS = 500;
+    private static final long BACKWARD_COOLDOWN_MS = 500;
     private static final long SEEK_REPLY_DELAY_MS = 200;
     private static final int SWITCH_SOURCE_FAILED = 1;
 
     private final ITerminalLogger logger;
     private final IServiceManager serviceManager;
     private final IPlayerModificationListener player;
+    private final Object skipLock = new Object();
+    private final Object playerLock = new Object();
+    private Timer forwardTimer = null;
+    private TimerTask pendingForward = null;
+    private long pendingSinceMs = 0;
+    private long lastBackwardMs = 0;
+    private boolean shutdown = false;
 
     public DiamondCarPlaySkip(ITerminalLogger logger, IServiceManager serviceManager,
                               IPlayerModificationListener player) {
@@ -32,27 +43,147 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     }
 
     public void skip(int count) {
-        boolean ok = false;
         try {
-            boolean forward = count >= 0;
-            int steps = count < 0 ? -count : count;
-            if (steps == 0) {
-                steps = 1;
+            log(this.logger, concat("cluster skip received, count=", count));
+            if (count == 0 || count == 1) {
+                handleSinglePress();
+                return;
             }
+
+            cancelPendingSkip();
+            boolean forward = count >= 0;
+            int steps = count == Integer.MIN_VALUE ? MAX_STEPS : (count < 0 ? -count : count);
             if (steps > MAX_STEPS) {
                 steps = MAX_STEPS;
             }
-            log(this.logger, concat("cluster skip received, count=", count));
-            for (int i = 0; i < steps; i++) {
-                this.player.skipButton(forward, false);
-                this.player.skipButton(forward, true);
+            boolean ok = sendSkip(forward, steps);
+            reportSkipResult(ok);
+        } catch (Throwable t) {
+            log(this.logger, concat("skip handler error: ", t));
+            reportSkipResult(false);
+        }
+    }
+
+    private void handleSinglePress() {
+        long now = System.currentTimeMillis();
+        long cooldownRemaining = 0;
+        long elapsedMs = 0;
+        boolean doublePress = false;
+        boolean fallbackForward = false;
+        boolean isShutdown = false;
+        Throwable timerError = null;
+
+        synchronized (this.skipLock) {
+            if (this.shutdown) {
+                isShutdown = true;
+            } else {
+                long sinceBackward = now - this.lastBackwardMs;
+                if (this.lastBackwardMs > 0 && sinceBackward >= 0 && sinceBackward < BACKWARD_COOLDOWN_MS) {
+                    cooldownRemaining = BACKWARD_COOLDOWN_MS - sinceBackward;
+                } else if (this.pendingForward != null) {
+                    this.pendingForward.cancel();
+                    this.pendingForward = null;
+                    elapsedMs = now - this.pendingSinceMs;
+                    this.lastBackwardMs = now;
+                    doublePress = true;
+                } else {
+                    final TimerTask task = new TimerTask() {
+                        public void run() {
+                            firePendingForward(this);
+                        }
+                    };
+                    try {
+                        if (this.forwardTimer == null) {
+                            this.forwardTimer = new Timer(true);
+                        }
+                        this.forwardTimer.schedule(task, DOUBLE_PRESS_WINDOW_MS);
+                        this.pendingForward = task;
+                        this.pendingSinceMs = now;
+                    } catch (Throwable t) {
+                        timerError = t;
+                        this.pendingForward = null;
+                        this.forwardTimer = null;
+                        fallbackForward = true;
+                    }
+                }
+            }
+        }
+
+        if (isShutdown) {
+            reportSkipResult(false);
+        } else if (cooldownRemaining > 0) {
+            log(this.logger, concat("skip ignored during backward cooldown, remainingMs=", cooldownRemaining));
+            reportSkipResult(true);
+        } else if (doublePress) {
+            log(this.logger, concat("double press detected, elapsedMs=", elapsedMs));
+            boolean ok = sendSkip(false, 1);
+            reportSkipResult(ok);
+        } else if (fallbackForward) {
+            log(this.logger, concat("double press timer failed, skipping forward immediately: ", timerError));
+            boolean ok = sendSkip(true, 1);
+            reportSkipResult(ok);
+        } else {
+            reportSkipResult(true);
+            log(this.logger, concat("armed forward timer, windowMs=", DOUBLE_PRESS_WINDOW_MS));
+        }
+    }
+
+    private void firePendingForward(TimerTask task) {
+        try {
+            boolean shouldFire;
+            synchronized (this.skipLock) {
+                shouldFire = !this.shutdown && this.pendingForward == task;
+                if (shouldFire) {
+                    this.pendingForward = null;
+                }
+            }
+            if (shouldFire) {
+                log(this.logger, "forward timer expired, sending forward skip");
+                sendSkip(true, 1);
+            }
+        } catch (Throwable t) {
+            log(this.logger, concat("double press timer error: ", t));
+        }
+    }
+
+    void cancelPendingSkip() {
+        synchronized (this.skipLock) {
+            if (this.pendingForward != null) {
+                this.pendingForward.cancel();
+                this.pendingForward = null;
+            }
+        }
+    }
+
+    void shutdown() {
+        synchronized (this.skipLock) {
+            this.shutdown = true;
+            if (this.pendingForward != null) {
+                this.pendingForward.cancel();
+                this.pendingForward = null;
+            }
+            if (this.forwardTimer != null) {
+                this.forwardTimer.cancel();
+                this.forwardTimer = null;
+            }
+            this.lastBackwardMs = 0;
+        }
+    }
+
+    private boolean sendSkip(boolean forward, int steps) {
+        try {
+            synchronized (this.playerLock) {
+                for (int i = 0; i < steps; i++) {
+                    this.player.skipButton(forward, false);
+                    this.player.skipButton(forward, true);
+                }
             }
             log(this.logger, forward ? "sent CarPlay skip forward" : "sent CarPlay skip backward");
-            ok = true;
+            return true;
         } catch (Throwable t) {
             log(this.logger, concat("skip failed: ", t));
+            return false;
         }
-        reportSkipResult(ok);
     }
 
     private void reportSkipResult(final boolean ok) {
@@ -92,6 +223,7 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     }
 
     public void startSeek(int direction) {
+        cancelPendingSkip();
         log(this.logger, concat("startSeek not supported for CarPlay, reporting seek stopped: ", direction));
         Thread t = new Thread(new Runnable() {
             public void run() {
@@ -162,6 +294,7 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     }
 
     public void switchSource(int sourceType, int slot, int partition) {
+        cancelPendingSkip();
         log(this.logger, concat("switchSource not supported for CarPlay, reporting failure: ", sourceType));
         withClusterService(new ClusterCall() {
             public void call(Object service) {
@@ -234,6 +367,12 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     }
 
     static String concat(String text, int value) {
+        StringBuffer sb = new StringBuffer(text);
+        sb.append(value);
+        return sb.toString();
+    }
+
+    static String concat(String text, long value) {
         StringBuffer sb = new StringBuffer(text);
         sb.append(value);
         return sb.toString();
