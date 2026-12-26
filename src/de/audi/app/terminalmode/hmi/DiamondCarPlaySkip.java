@@ -9,6 +9,8 @@ import de.audi.atip.interapp.combi.bap.audio.CombiBAPServiceToneListener;
 import de.audi.atip.interapp.combi.bap.audio.CombiBAPSourceChangeService;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Timer;
+import java.util.TimerTask;
 import org.osgi.framework.ServiceReference;
 
 public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, CombiBAPServiceToneListener {
@@ -27,16 +29,11 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     private final IPlayerModificationListener player;
     private final Object skipLock = new Object();
     private final Object playerLock = new Object();
-    private boolean pendingForward = false;
-    private boolean pendingArmed = false;
-    private int pendingGeneration = 0;
+    private Timer forwardTimer = null;
+    private TimerTask pendingForward = null;
     private long pendingSinceMs = 0;
-    private long pendingArmStartMs = 0;
-    private long pendingDeadlineMs = 0;
-    private long cooldownStartMs = 0;
-    private long cooldownUntilMs = 0;
+    private long lastBackwardMs = 0;
     private boolean shutdown = false;
-    private Thread timerThread = null;
 
     public DiamondCarPlaySkip(ITerminalLogger logger, IServiceManager serviceManager,
                               IPlayerModificationListener player) {
@@ -45,91 +42,11 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
         this.player = player;
     }
 
-    void start() {
-        synchronized (this.skipLock) {
-            try {
-                ensureTimerThreadLocked();
-            } catch (Throwable t) {
-                log(this.logger, concat("pre-starting timer thread failed: ", t));
-            }
-        }
-    }
-
     public void skip(int count) {
         try {
             log(this.logger, concat("cluster skip received, count=", count));
             if (count == 0 || count == 1) {
-                boolean doublePress = false;
-                int generation = 0;
-                long elapsedMs = 0;
-                long cooldownRemaining = 0;
-                long now = System.currentTimeMillis();
-                synchronized (this.skipLock) {
-                    if (this.cooldownUntilMs > 0) {
-                        if (now < this.cooldownStartMs || now >= this.cooldownUntilMs) {
-                            this.cooldownStartMs = 0;
-                            this.cooldownUntilMs = 0;
-                        } else {
-                            cooldownRemaining = this.cooldownUntilMs - now;
-                        }
-                    }
-                    if (cooldownRemaining == 0) {
-                        if (this.pendingForward) {
-                            this.pendingForward = false;
-                            this.pendingArmed = false;
-                            this.pendingGeneration++;
-                            elapsedMs = now - this.pendingSinceMs;
-                            this.cooldownStartMs = now;
-                            this.cooldownUntilMs = now + BACKWARD_COOLDOWN_MS;
-                            this.skipLock.notifyAll();
-                            doublePress = true;
-                        } else {
-                            this.pendingForward = true;
-                            this.pendingArmed = false;
-                            this.pendingGeneration++;
-                            this.pendingSinceMs = now;
-                            generation = this.pendingGeneration;
-                        }
-                    }
-                }
-                if (cooldownRemaining > 0) {
-                    log(this.logger, concatLong("skip ignored during backward cooldown, remainingMs=", cooldownRemaining));
-                    reportSkipResult(true);
-                    return;
-                }
-                if (doublePress) {
-                    log(this.logger, concatLong("double press detected, elapsedMs=", elapsedMs));
-                    boolean ok = sendSkip(false, 1);
-                    reportSkipResult(ok);
-                } else {
-                    reportSkipResult(true);
-                    boolean armed = false;
-                    boolean fallbackForward = false;
-                    synchronized (this.skipLock) {
-                        if (!this.shutdown && this.pendingForward && this.pendingGeneration == generation) {
-                            long armStart = System.currentTimeMillis();
-                            this.pendingArmStartMs = armStart;
-                            this.pendingDeadlineMs = armStart + DOUBLE_PRESS_WINDOW_MS;
-                            this.pendingArmed = true;
-                            try {
-                                ensureTimerThreadLocked();
-                                this.skipLock.notifyAll();
-                                armed = true;
-                            } catch (Throwable t) {
-                                log(this.logger, concat("double press timer failed, skipping forward immediately: ", t));
-                                this.pendingForward = false;
-                                this.pendingArmed = false;
-                                this.pendingGeneration++;
-                                fallbackForward = true;
-                            }
-                        }
-                    }
-                    if (armed) {
-                        log(this.logger, concatLong("armed forward timer, windowMs=", DOUBLE_PRESS_WINDOW_MS));
-                    } else if (fallbackForward) {
-                        sendSkip(true, 1);
-                    }
-                }
+                handleSinglePress();
                 return;
             }
 
@@ -147,97 +64,93 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
         }
     }
 
-    private void ensureTimerThreadLocked() {
-        if (this.shutdown) {
-            return;
-        }
-        if (this.timerThread == null || !this.timerThread.isAlive()) {
-            Thread t = new Thread(new Runnable() {
-                public void run() {
-                    timerLoop();
+    private void handleSinglePress() {
+        long now = System.currentTimeMillis();
+        long cooldownRemaining = 0;
+        long elapsedMs = 0;
+        boolean doublePress = false;
+        boolean fallbackForward = false;
+        boolean isShutdown = false;
+        Throwable timerError = null;
+
+        synchronized (this.skipLock) {
+            if (this.shutdown) {
+                isShutdown = true;
+            } else {
+                long sinceBackward = now - this.lastBackwardMs;
+                if (this.lastBackwardMs > 0 && sinceBackward >= 0 && sinceBackward < BACKWARD_COOLDOWN_MS) {
+                    cooldownRemaining = BACKWARD_COOLDOWN_MS - sinceBackward;
+                } else if (this.pendingForward != null) {
+                    this.pendingForward.cancel();
+                    this.pendingForward = null;
+                    elapsedMs = now - this.pendingSinceMs;
+                    this.lastBackwardMs = now;
+                    doublePress = true;
+                } else {
+                    final TimerTask task = new TimerTask() {
+                        public void run() {
+                            firePendingForward(this);
+                        }
+                    };
+                    try {
+                        if (this.forwardTimer == null) {
+                            this.forwardTimer = new Timer(true);
+                        }
+                        this.forwardTimer.schedule(task, DOUBLE_PRESS_WINDOW_MS);
+                        this.pendingForward = task;
+                        this.pendingSinceMs = now;
+                    } catch (Throwable t) {
+                        timerError = t;
+                        this.pendingForward = null;
+                        this.forwardTimer = null;
+                        fallbackForward = true;
+                    }
                 }
-            }, "DiamondCarPlaySkip-timer");
-            t.setDaemon(true);
-            t.start();
-            this.timerThread = t;
+            }
+        }
+
+        if (isShutdown) {
+            reportSkipResult(false);
+        } else if (cooldownRemaining > 0) {
+            log(this.logger, concat("skip ignored during backward cooldown, remainingMs=", cooldownRemaining));
+            reportSkipResult(true);
+        } else if (doublePress) {
+            log(this.logger, concat("double press detected, elapsedMs=", elapsedMs));
+            boolean ok = sendSkip(false, 1);
+            reportSkipResult(ok);
+        } else if (fallbackForward) {
+            log(this.logger, concat("double press timer failed, skipping forward immediately: ", timerError));
+            boolean ok = sendSkip(true, 1);
+            reportSkipResult(ok);
+        } else {
+            reportSkipResult(true);
+            log(this.logger, concat("armed forward timer, windowMs=", DOUBLE_PRESS_WINDOW_MS));
         }
     }
 
-    private void timerLoop() {
+    private void firePendingForward(TimerTask task) {
         try {
-            while (true) {
-                boolean shouldFire = false;
-                synchronized (this.skipLock) {
-                    while (!this.shutdown && (!this.pendingForward || !this.pendingArmed)) {
-                        try {
-                            this.skipLock.wait();
-                        } catch (InterruptedException e) {
-                            if (this.pendingForward) {
-                                this.pendingForward = false;
-                                this.pendingArmed = false;
-                                this.pendingGeneration++;
-                            }
-                            log(this.logger, "double press timer interrupted while idle, exiting");
-                            return;
-                        }
-                    }
-                    if (this.shutdown) {
-                        return;
-                    }
-                    int gen = this.pendingGeneration;
-                    long start = this.pendingArmStartMs;
-                    long deadline = this.pendingDeadlineMs;
-                    while (!this.shutdown && this.pendingForward && this.pendingArmed && this.pendingGeneration == gen) {
-                        long now = System.currentTimeMillis();
-                        long remaining = now < start ? 0 : deadline - now;
-                        if (remaining <= 0) {
-                            this.pendingForward = false;
-                            this.pendingArmed = false;
-                            this.pendingGeneration++;
-                            shouldFire = true;
-                            break;
-                        }
-                        try {
-                            this.skipLock.wait(remaining);
-                        } catch (InterruptedException e) {
-                            if (this.pendingForward && this.pendingGeneration == gen) {
-                                this.pendingForward = false;
-                                this.pendingArmed = false;
-                                this.pendingGeneration++;
-                            }
-                            log(this.logger, "double press timer interrupted, pending skip cancelled");
-                            return;
-                        }
-                    }
-                }
+            boolean shouldFire;
+            synchronized (this.skipLock) {
+                shouldFire = !this.shutdown && this.pendingForward == task;
                 if (shouldFire) {
-                    log(this.logger, "forward timer expired, sending forward skip");
-                    sendSkip(true, 1);
+                    this.pendingForward = null;
                 }
+            }
+            if (shouldFire) {
+                log(this.logger, "forward timer expired, sending forward skip");
+                sendSkip(true, 1);
             }
         } catch (Throwable t) {
-            synchronized (this.skipLock) {
-                this.pendingForward = false;
-                this.pendingArmed = false;
-                this.pendingGeneration++;
-            }
             log(this.logger, concat("double press timer error: ", t));
-        } finally {
-            synchronized (this.skipLock) {
-                if (this.timerThread == Thread.currentThread()) {
-                    this.timerThread = null;
-                }
-            }
         }
     }
 
     void cancelPendingSkip() {
         synchronized (this.skipLock) {
-            if (this.pendingForward) {
-                this.pendingForward = false;
-                this.pendingArmed = false;
-                this.pendingGeneration++;
-                this.skipLock.notifyAll();
+            if (this.pendingForward != null) {
+                this.pendingForward.cancel();
+                this.pendingForward = null;
             }
         }
     }
@@ -245,12 +158,15 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
     void shutdown() {
         synchronized (this.skipLock) {
             this.shutdown = true;
-            this.pendingForward = false;
-            this.pendingArmed = false;
-            this.cooldownStartMs = 0;
-            this.cooldownUntilMs = 0;
-            this.pendingGeneration++;
-            this.skipLock.notifyAll();
+            if (this.pendingForward != null) {
+                this.pendingForward.cancel();
+                this.pendingForward = null;
+            }
+            if (this.forwardTimer != null) {
+                this.forwardTimer.cancel();
+                this.forwardTimer = null;
+            }
+            this.lastBackwardMs = 0;
         }
     }
 
@@ -456,7 +372,7 @@ public class DiamondCarPlaySkip implements CombiBAPServiceTerminalModeListener, 
         return sb.toString();
     }
 
-    static String concatLong(String text, long value) {
+    static String concat(String text, long value) {
         StringBuffer sb = new StringBuffer(text);
         sb.append(value);
         return sb.toString();
